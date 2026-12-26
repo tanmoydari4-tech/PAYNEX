@@ -42,6 +42,16 @@ supabase functions deploy webhook-dispatcher
 
 Leave `PAYMENT_PROVIDER_KEY_ID`, `PAYMENT_PROVIDER_KEY_SECRET`, and `PAYMENT_PROVIDER_WEBHOOK_SECRET` unset until contracted with an authorized payment provider.
 
-## 6. Periodic Security Hygiene (`pg_cron`)
+## 6. Connect GitHub Pages Frontend to Supabase Backend
+
+After deploying `paynex-api`, rebuild `/docs/` with your live Edge Function base URL (never put `SUPABASE_SERVICE_ROLE_KEY` here):
+
+```bash
+VITE_API_BASE_URL="https://<YOUR_PROJECT_REF>.supabase.co/functions/v1/paynex-api" npm run build:pages
+```
+
+Then commit and push `/docs/` to `main`.
+
+## 7. Periodic Security Hygiene (`pg_cron`)
 
 Schedule `select public.cleanup_expired_security_state();` hourly in Supabase to clear stale rate-limit windows, expired idempotency records, and old temporary bans.

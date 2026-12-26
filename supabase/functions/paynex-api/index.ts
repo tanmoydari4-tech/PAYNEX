@@ -158,6 +158,155 @@ Deno.serve(async (req: Request) => {
     return { apiKey };
   }
 
+  // Public merchant registration (strictly rate-limited, always starts PENDING, issues one-time TEST key)
+  if (req.method === 'POST' && path === '/api/v1/merchant/register') {
+    const regLimit = await enforceDistributedRateLimit(supabase, `reg:${ipKey}`, 5, 3600);
+    if (!regLimit.allowed) {
+      await recordAbuseStrike(supabase, ipKey, 'Merchant registration flood', 60, 3);
+      return json(429, { error: 'Too many registration attempts. Please try again later.' }, origin, {
+        'Retry-After': String(regLimit.retryAfterSeconds),
+      });
+    }
+
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = JSON.parse(rawBody || '{}');
+    } catch {
+      return json(400, { error: 'Invalid JSON payload' }, origin);
+    }
+
+    const businessName = String(payload.businessName ?? '').trim().slice(0, 120);
+    const ownerName = String(payload.ownerName ?? '').trim().slice(0, 120);
+    const email = String(payload.email ?? '').trim().toLowerCase().slice(0, 180);
+    const phoneNumber = String(payload.phoneNumber ?? '').trim().slice(0, 30);
+    const rawWebsite = String(payload.websiteUrl ?? '').trim().replace(/^(https?:\/\/)+/i, 'https://');
+    const businessCategory = String(payload.businessCategory ?? '').trim().slice(0, 80);
+    const businessAddress = String(payload.businessAddress ?? '').trim().slice(0, 400);
+    const password = String(payload.password ?? '');
+
+    if (!businessName || !ownerName || !email || !phoneNumber || !rawWebsite || !businessCategory || !businessAddress) {
+      return json(400, { error: 'All merchant registration fields are required' }, origin);
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return json(400, { error: 'Please enter a valid business email address' }, origin);
+    }
+    const urlCheck = isSafeWebhookUrl(rawWebsite);
+    if (!urlCheck.ok) {
+      return json(400, { error: 'Please provide a valid public HTTPS website URL' }, origin);
+    }
+    if (password.length < 10 || !/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/\d/.test(password)) {
+      return json(400, { error: 'Password must be at least 10 characters with uppercase, lowercase, and a number' }, origin);
+    }
+
+    let normalizedOrigin: string;
+    try {
+      normalizedOrigin = new URL(rawWebsite).origin.toLowerCase();
+    } catch {
+      return json(400, { error: 'Invalid website URL format' }, origin);
+    }
+
+    const [{ data: dupEmail }, { data: dupSite }] = await Promise.all([
+      supabase.from('merchants').select('id').eq('email', email).maybeSingle(),
+      supabase.from('merchants').select('id').eq('primary_website_url', normalizedOrigin).maybeSingle(),
+    ]);
+    if (dupEmail) {
+      return json(409, { error: 'A merchant account with this email already exists' }, origin);
+    }
+    if (dupSite) {
+      return json(409, { error: 'This website URL is already registered' }, origin);
+    }
+
+    const { data: createdAuth, error: authError } = await supabase.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: false,
+      user_metadata: { full_name: ownerName },
+    });
+    if (authError || !createdAuth?.user) {
+      return json(409, { error: 'Unable to register this email address' }, origin);
+    }
+
+    const userId = createdAuth.user.id;
+    const { error: profileError } = await supabase.from('profiles').insert({
+      id: userId,
+      email,
+      full_name: ownerName,
+      role: 'MERCHANT',
+    });
+    if (profileError) {
+      await supabase.auth.admin.deleteUser(userId);
+      return json(500, { error: 'Could not initialize merchant profile' }, origin);
+    }
+
+    const merchantCode = `MRC-${crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+    const { data: merchant, error: merchantError } = await supabase
+      .from('merchants')
+      .insert({
+        owner_profile_id: userId,
+        merchant_code: merchantCode,
+        business_name: businessName,
+        owner_name: ownerName,
+        email,
+        phone_number: phoneNumber,
+        primary_website_url: normalizedOrigin,
+        business_category: businessCategory,
+        business_address: businessAddress,
+        status: 'PENDING',
+        live_mode_enabled: false,
+      })
+      .select('id, merchant_code, status')
+      .single();
+
+    if (merchantError || !merchant) {
+      await supabase.auth.admin.deleteUser(userId);
+      return json(409, { error: 'Merchant registration could not be completed' }, origin);
+    }
+
+    const verifyTokenHash = await sha256Hex(crypto.randomUUID());
+    await supabase.from('merchant_websites').insert({
+      merchant_id: merchant.id,
+      domain_url: normalizedOrigin,
+      display_name: businessName,
+      status: 'PENDING',
+      verification_token_hash: verifyTokenHash,
+    });
+
+    const publicKey = `pk_test_${crypto.randomUUID().replace(/-/g, '')}`;
+    const secretKeyOnce = `sk_test_${crypto.randomUUID().replace(/-/g, '')}${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const secretKeyHash = await sha256Hex(secretKeyOnce);
+
+    const { error: keyError } = await supabase.from('merchant_api_keys').insert({
+      merchant_id: merchant.id,
+      mode: 'TEST',
+      public_key: publicKey,
+      secret_key_hash: secretKeyHash,
+      secret_key_prefix: secretKeyOnce.slice(0, 12),
+      label: 'Initial Test Mode Key',
+      status: 'ACTIVE',
+    });
+    if (keyError) {
+      await supabase.from('merchants').delete().eq('id', merchant.id);
+      await supabase.auth.admin.deleteUser(userId);
+      return json(500, { error: 'Could not issue initial API credentials' }, origin);
+    }
+
+    return json(
+      201,
+      {
+        merchantId: merchant.id,
+        merchantCode: merchant.merchant_code,
+        status: merchant.status,
+        message: 'Your merchant application is saved as PENDING and awaits Super Admin approval.',
+        initialTestCredentials: {
+          mode: 'TEST',
+          publicKey,
+          secretKeyOnce,
+        },
+      },
+      origin
+    );
+  }
+
   // Public checkout status lookup — strictly minimal non-PII fields + tight rate limit (anti-scraping)
   const checkoutMatch = path.match(/^\/api\/v1\/checkout\/([A-Za-z0-9_-]{6,40})$/);
   if (req.method === 'GET' && checkoutMatch) {
