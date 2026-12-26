@@ -21,7 +21,7 @@ Go to **Settings → Pages → Build and deployment → Source** and select **Gi
 ## 4. Deployment Flow
 
 Push to `main` to trigger `.github/workflows/deploy-pages.yml`:
-1. Runs `npm install --no-audit --no-fund`
+1. Runs `npm install --legacy-peer-deps --no-audit --no-fund`
 2. Runs TypeScript verification (`npm run lint`)
 3. Runs the automated security and functional test suite (`npm test`)
 4. Builds the static Vite output into `./dist` with relative asset paths (`VITE_BASE_PATH=./`)
