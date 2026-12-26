@@ -1180,6 +1180,8 @@ export function createPaynexApp(db: DatabaseSync) {
   });
 
   app.get('/api/v1/merchant/transactions', publicApiRateLimit, requireMerchantApiKey, (req: AuthedRequest, res) => {
+    const requestedLimit = Number(req.query.limit ?? 25);
+    const safeLimit = Number.isFinite(requestedLimit) ? Math.min(Math.max(Math.floor(requestedLimit), 1), 50) : 25;
     const rows = db
       .prepare(
         `SELECT t.id, o.order_ref, t.mode, t.channel, t.utr_reference, t.submitted_amount_inr, t.verified_amount_inr, t.status, t.reconciled, t.payment_date, t.created_at
@@ -1187,10 +1189,10 @@ export function createPaynexApp(db: DatabaseSync) {
          JOIN payment_orders o ON o.id = t.order_id
          WHERE t.merchant_id = ?
          ORDER BY t.created_at DESC
-         LIMIT 100`
+         LIMIT ?`
       )
-      .all(req.apiMerchant!.id);
-    res.json({ transactions: rows });
+      .all(req.apiMerchant!.id, safeLimit);
+    res.json({ transactions: rows, limit: safeLimit });
   });
 
   // ============================================================================
@@ -2366,6 +2368,15 @@ export function createPaynexApp(db: DatabaseSync) {
       summary: `Merchant requested Live Mode activation review.`,
     });
     res.json({ ok: true });
+  });
+
+  // Generic error handler — prevents stack traces or internal details from leaking to clients
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Malformed JSON request body.' });
+      return;
+    }
+    res.status(500).json({ error: 'An unexpected server error occurred.' });
   });
 
   return app;

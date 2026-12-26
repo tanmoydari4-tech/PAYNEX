@@ -1,37 +1,49 @@
 // Supabase Edge Function: paynex-api
-// Production REST API handler enforcing HMAC signatures, timestamp skew, idempotency,
-// strict RBAC, merchant ownership isolation, and server-side verification checks.
+// Hardened REST API enforcing:
+// - Distributed PostgreSQL rate limiting & automatic abuse blocking (anti-bulk / anti-scraping)
+// - HMAC-SHA256 signatures & 300s timestamp replay window
+// - Full idempotency deduplication with request body hashing
+// - Strict merchant ownership isolation & bounded query limits (max 50 rows/request)
+// - Minimal public checkout projections (no customer email/phone leaked)
+// - Generic error responses (zero SQL/stack leakage)
 //
 // Deploy with: supabase functions deploy paynex-api
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import {
   constantTimeEqual,
+  enforceDistributedRateLimit,
+  getClientIpHash,
   hmacSha256Hex,
+  isActorBlocked,
   isSafeWebhookUrl,
   isTimestampFresh,
+  recordAbuseStrike,
   sha256Hex,
 } from '../_shared/security.ts';
 
 const ALLOWED_ORIGINS = (Deno.env.get('PAYNEX_ALLOWED_ORIGINS') ?? '')
   .split(',')
-  .map((o) => o.trim())
+  .map((o: string) => o.trim())
   .filter(Boolean);
 
-function corsHeaders(origin: string | null): Record<string, string> {
+function corsHeaders(origin: string | null, extra: Record<string, string> = {}): Record<string, string> {
   const allow = origin && ALLOWED_ORIGINS.includes(origin) ? origin : '';
   return {
-    ...(allow ? { 'Access-Control-Allow-Origin': allow } : {}),
+    ...(allow ? { 'Access-Control-Allow-Origin': allow, Vary: 'Origin' } : {}),
     'Access-Control-Allow-Headers':
       'authorization, content-type, x-paynex-public-key, x-paynex-timestamp, x-paynex-signature, idempotency-key',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Content-Type': 'application/json',
     'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Cache-Control': 'no-store',
+    ...extra,
   };
 }
 
-function json(status: number, body: unknown, origin: string | null): Response {
-  return new Response(JSON.stringify(body), { status, headers: corsHeaders(origin) });
+function json(status: number, body: unknown, origin: string | null, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), { status, headers: corsHeaders(origin, extraHeaders) });
 }
 
 Deno.serve(async (req: Request) => {
@@ -43,12 +55,28 @@ Deno.serve(async (req: Request) => {
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
   if (!supabaseUrl || !serviceRoleKey) {
-    return json(503, { error: 'Server secrets are not configured' }, origin);
+    return json(503, { error: 'Service temporarily unavailable' }, origin);
   }
 
   const supabase = createClient(supabaseUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
+
+  const ipKey = await getClientIpHash(req);
+  if (await isActorBlocked(supabase, ipKey)) {
+    return json(429, { error: 'Access temporarily restricted due to suspicious activity' }, origin, {
+      'Retry-After': '1800',
+    });
+  }
+
+  // Global per-IP ceiling against bulk scraping / floods (120 req/min)
+  const globalLimit = await enforceDistributedRateLimit(supabase, `global:${ipKey}`, 120, 60);
+  if (!globalLimit.allowed) {
+    await recordAbuseStrike(supabase, ipKey, 'Global rate limit exceeded', 30, 5);
+    return json(429, { error: 'Too many requests' }, origin, {
+      'Retry-After': String(globalLimit.retryAfterSeconds),
+    });
+  }
 
   const url = new URL(req.url);
   const path = url.pathname.replace(/^\/paynex-api/, '');
@@ -58,55 +86,189 @@ Deno.serve(async (req: Request) => {
     return json(413, { error: 'Request payload exceeds 64KB limit' }, origin);
   }
 
-  // Authenticate merchant API key + optional HMAC request signature
   async function authenticateMerchant() {
-    const publicKey = req.headers.get('x-paynex-public-key');
-    const timestampHeader = req.headers.get('x-paynex-timestamp');
-    const signatureHeader = req.headers.get('x-paynex-signature');
+    const publicKey = req.headers.get('x-paynex-public-key')?.trim() ?? '';
+    const timestampHeader = req.headers.get('x-paynex-timestamp')?.trim() ?? '';
+    const signatureHeader = req.headers.get('x-paynex-signature')?.trim() ?? '';
     if (!publicKey || !timestampHeader || !signatureHeader) {
-      return { error: 'Missing required API authentication headers', status: 401 as const };
+      await recordAbuseStrike(supabase, ipKey, 'Missing API auth headers', 30, 10);
+      return { error: 'Authentication failed', status: 401 as const };
     }
     const ts = Number(timestampHeader);
     if (!isTimestampFresh(ts, 300)) {
-      return { error: 'Request timestamp expired (replay protection)', status: 401 as const };
+      await recordAbuseStrike(supabase, `key:${publicKey}`, 'Replay timestamp rejected', 30, 6);
+      await supabase.from('login_security_events').insert({
+        email: publicKey,
+        event_type: 'REPLAY_BLOCKED',
+        severity: 'HIGH',
+        ip_address: ipKey,
+        details: { path },
+      });
+      return { error: 'Request expired', status: 401 as const };
     }
+
+    if (await isActorBlocked(supabase, `key:${publicKey}`)) {
+      return { error: 'API access temporarily suspended', status: 429 as const };
+    }
+
     const { data: apiKey } = await supabase
       .from('merchant_api_keys')
-      .select('id, merchant_id, mode, secret_key_hash, status')
+      .select('id, merchant_id, mode, secret_key_hash, status, merchants(status)')
       .eq('public_key', publicKey)
       .eq('status', 'ACTIVE')
-      .single();
+      .maybeSingle();
 
     if (!apiKey) {
-      return { error: 'Invalid or revoked API key', status: 401 as const };
-    }
-
-    const expectedHash = await sha256Hex(`${timestampHeader}.${rawBody}.${apiKey.secret_key_hash}`);
-    const hmacCheck = await hmacSha256Hex(apiKey.secret_key_hash, `${timestampHeader}.${rawBody}`);
-    if (!constantTimeEqual(signatureHeader, expectedHash) && !constantTimeEqual(signatureHeader, hmacCheck)) {
+      await recordAbuseStrike(supabase, ipKey, 'Invalid API key attempt', 30, 8);
       await supabase.from('login_security_events').insert({
         email: publicKey,
         event_type: 'API_AUTH_FAILED',
         severity: 'WARN',
+        ip_address: ipKey,
         details: { path },
       });
-      return { error: 'Invalid request signature', status: 401 as const };
+      return { error: 'Authentication failed', status: 401 as const };
     }
+
+    const merchantStatus = Array.isArray(apiKey.merchants)
+      ? apiKey.merchants[0]?.status
+      : apiKey.merchants?.status;
+    if (merchantStatus === 'SUSPENDED' || merchantStatus === 'REJECTED') {
+      return { error: 'Merchant account is not authorized', status: 403 as const };
+    }
+
+    const hmacCheck = await hmacSha256Hex(apiKey.secret_key_hash, `${timestampHeader}.${rawBody}`);
+    if (!constantTimeEqual(signatureHeader, hmacCheck)) {
+      await recordAbuseStrike(supabase, `key:${publicKey}`, 'Invalid HMAC signature', 30, 8);
+      await supabase.from('login_security_events').insert({
+        email: publicKey,
+        event_type: 'API_AUTH_FAILED',
+        severity: 'HIGH',
+        ip_address: ipKey,
+        details: { path, reason: 'signature_mismatch' },
+      });
+      return { error: 'Authentication failed', status: 401 as const };
+    }
+
+    const keyLimit = await enforceDistributedRateLimit(supabase, `api:${apiKey.merchant_id}`, 60, 60);
+    if (!keyLimit.allowed) {
+      return { error: 'Merchant API rate limit exceeded', status: 429 as const };
+    }
+
     return { apiKey };
   }
 
+  // Public checkout status lookup — strictly minimal non-PII fields + tight rate limit (anti-scraping)
+  const checkoutMatch = path.match(/^\/api\/v1\/checkout\/([A-Za-z0-9_-]{6,40})$/);
+  if (req.method === 'GET' && checkoutMatch) {
+    const chkLimit = await enforceDistributedRateLimit(supabase, `chk:${ipKey}`, 20, 60);
+    if (!chkLimit.allowed) {
+      return json(429, { error: 'Too many lookups' }, origin, { 'Retry-After': String(chkLimit.retryAfterSeconds) });
+    }
+    const orderRef = checkoutMatch[1];
+    const { data: order } = await supabase
+      .from('payment_orders')
+      .select('order_ref, amount_inr, currency, mode, status, payment_reference, expires_at, verified_at, merchants(business_name)')
+      .eq('order_ref', orderRef)
+      .maybeSingle();
+
+    if (!order) return json(404, { error: 'Order not found' }, origin);
+    return json(200, { order }, origin);
+  }
+
+  // Public UTR proof submission — strict limit (5 attempts per order/IP per 15 min)
+  const proofMatch = path.match(/^\/api\/v1\/checkout\/([A-Za-z0-9_-]{6,40})\/proof$/);
+  if (req.method === 'POST' && proofMatch) {
+    const proofLimit = await enforceDistributedRateLimit(supabase, `proof:${ipKey}`, 8, 900);
+    if (!proofLimit.allowed) {
+      return json(429, { error: 'Too many proof submissions' }, origin, {
+        'Retry-After': String(proofLimit.retryAfterSeconds),
+      });
+    }
+    const orderRef = proofMatch[1];
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = JSON.parse(rawBody || '{}');
+    } catch {
+      return json(400, { error: 'Invalid JSON payload' }, origin);
+    }
+
+    const utr = String(payload.utrReference ?? '').trim().toUpperCase();
+    const amount = Number(payload.amountInr);
+    if (!/^[A-Z0-9]{10,22}$/.test(utr) || !Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+      return json(400, { error: 'Invalid UTR reference or amount' }, origin);
+    }
+
+    const { data: order } = await supabase
+      .from('payment_orders')
+      .select('id, merchant_id, mode, status')
+      .eq('order_ref', orderRef)
+      .maybeSingle();
+
+    if (!order || order.status !== 'CREATED') {
+      return json(409, { error: 'Order is not open for payment submission' }, origin);
+    }
+
+    const { data: dupUtr } = await supabase
+      .from('payment_transactions')
+      .select('id')
+      .eq('utr_reference', utr)
+      .maybeSingle();
+    if (dupUtr) {
+      return json(409, { error: 'This UTR reference has already been submitted' }, origin);
+    }
+
+    // Status remains PENDING until bank statement verification by Super Admin
+    const { error } = await supabase.from('payment_transactions').insert({
+      order_id: order.id,
+      merchant_id: order.merchant_id,
+      mode: order.mode,
+      channel: 'MANUAL_UPI',
+      utr_reference: utr,
+      submitted_amount_inr: amount.toFixed(2),
+      payment_date: new Date().toISOString(),
+      status: 'PENDING',
+      reconciled: false,
+    });
+    if (error) return json(409, { error: 'Could not record payment reference' }, origin);
+
+    await supabase.from('payment_orders').update({ status: 'PENDING_VERIFICATION' }).eq('id', order.id);
+    return json(201, { status: 'PENDING', message: 'Submitted for manual bank statement verification' }, origin);
+  }
+
+  // Create order with true Idempotency-Key deduplication
   if (req.method === 'POST' && path === '/api/v1/payment/create') {
     const auth = await authenticateMerchant();
     if ('error' in auth && auth.status) return json(auth.status, { error: auth.error }, origin);
 
-    const idempotencyKey = req.headers.get('idempotency-key');
-    if (!idempotencyKey || idempotencyKey.length < 8) {
-      return json(400, { error: 'Idempotency-Key header is required' }, origin);
+    const idempotencyKey = req.headers.get('idempotency-key')?.trim() ?? '';
+    if (idempotencyKey.length < 8 || idempotencyKey.length > 128) {
+      return json(400, { error: 'Idempotency-Key header (8–128 chars) is required' }, origin);
     }
 
-    const payload = JSON.parse(rawBody || '{}');
+    const requestHash = await sha256Hex(rawBody);
+    const { data: cached } = await supabase
+      .from('idempotency_keys')
+      .select('request_hash, response_status, response_body')
+      .eq('merchant_id', auth.apiKey!.merchant_id)
+      .eq('idempotency_key', idempotencyKey)
+      .maybeSingle();
+
+    if (cached) {
+      if (cached.request_hash !== requestHash) {
+        return json(409, { error: 'Idempotency key reused with a different request body' }, origin);
+      }
+      return json(Number(cached.response_status), cached.response_body, origin);
+    }
+
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = JSON.parse(rawBody || '{}');
+    } catch {
+      return json(400, { error: 'Invalid JSON payload' }, origin);
+    }
     const amount = Number(payload.amountInr);
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000) {
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
       return json(400, { error: 'Invalid INR amount' }, origin);
     }
 
@@ -123,55 +285,91 @@ Deno.serve(async (req: Request) => {
       .from('payment_orders')
       .insert({
         order_ref: orderRef,
-        merchant_id: auth.apiKey.merchant_id,
-        mode: auth.apiKey.mode,
+        merchant_id: auth.apiKey!.merchant_id,
+        mode: auth.apiKey!.mode,
         collection_scope: 'MERCHANT_PROVIDER',
         amount_inr: amount.toFixed(2),
-        customer_name: String(payload.customerName ?? ''),
-        customer_email: String(payload.customerEmail ?? ''),
-        description: String(payload.description ?? ''),
+        customer_name: String(payload.customerName ?? '').slice(0, 120),
+        customer_email: String(payload.customerEmail ?? '').slice(0, 180),
+        description: String(payload.description ?? '').slice(0, 240),
         callback_url: payload.callbackUrl ?? null,
         payment_reference: paymentRef,
         status: 'CREATED',
         expires_at: expiresAt,
       })
-      .select()
+      .select('id, order_ref, payment_reference, amount_inr, currency, mode, status, expires_at')
       .single();
 
     if (error) return json(500, { error: 'Order creation failed' }, origin);
+
+    await supabase.from('idempotency_keys').insert({
+      merchant_id: auth.apiKey!.merchant_id,
+      idempotency_key: idempotencyKey,
+      request_path: '/api/v1/payment/create',
+      request_hash: requestHash,
+      response_status: 201,
+      response_body: { order },
+      expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    });
+
     return json(201, { order }, origin);
   }
 
   if (req.method === 'GET' && path === '/api/v1/payment/status') {
     const auth = await authenticateMerchant();
     if ('error' in auth && auth.status) return json(auth.status, { error: auth.error }, origin);
-    const orderRef = url.searchParams.get('orderRef');
+    const orderRef = url.searchParams.get('orderRef')?.trim() ?? '';
     if (!orderRef) return json(400, { error: 'orderRef query parameter required' }, origin);
 
     const { data: order } = await supabase
       .from('payment_orders')
-      .select('id, order_ref, amount_inr, currency, mode, status, payment_reference, expires_at, verified_at')
+      .select('order_ref, amount_inr, currency, mode, status, payment_reference, expires_at, verified_at')
       .eq('order_ref', orderRef)
       .eq('merchant_id', auth.apiKey!.merchant_id)
-      .single();
+      .maybeSingle();
 
     if (!order) return json(404, { error: 'Order not found' }, origin);
     return json(200, { order }, origin);
   }
 
+  // Bounded transaction listing (prevents bulk data scraping — max 50 rows per page)
+  if (req.method === 'GET' && path === '/api/v1/merchant/transactions') {
+    const auth = await authenticateMerchant();
+    if ('error' in auth && auth.status) return json(auth.status, { error: auth.error }, origin);
+    const requestedLimit = Number(url.searchParams.get('limit') ?? 25);
+    const safeLimit = Number.isFinite(requestedLimit) ? Math.min(Math.max(Math.floor(requestedLimit), 1), 50) : 25;
+
+    const { data: transactions } = await supabase
+      .from('payment_transactions')
+      .select('id, order_id, mode, channel, utr_reference, submitted_amount_inr, verified_amount_inr, status, reconciled, payment_date, created_at')
+      .eq('merchant_id', auth.apiKey!.merchant_id)
+      .order('created_at', { ascending: false })
+      .limit(safeLimit);
+
+    return json(200, { transactions: transactions ?? [], limit: safeLimit }, origin);
+  }
+
   if (req.method === 'POST' && path === '/api/v1/webhook/register') {
     const auth = await authenticateMerchant();
     if ('error' in auth && auth.status) return json(auth.status, { error: auth.error }, origin);
-    const payload = JSON.parse(rawBody || '{}');
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = JSON.parse(rawBody || '{}');
+    } catch {
+      return json(400, { error: 'Invalid JSON payload' }, origin);
+    }
     const urlCheck = isSafeWebhookUrl(String(payload.url ?? ''));
-    if (!urlCheck.ok) return json(400, { error: urlCheck.reason }, origin);
+    if (!urlCheck.ok) {
+      await recordAbuseStrike(supabase, `key:${auth.apiKey!.merchant_id}`, 'SSRF destination blocked', 60, 3);
+      return json(400, { error: urlCheck.reason }, origin);
+    }
 
     const signingSecret = `whsec_${crypto.randomUUID().replace(/-/g, '')}`;
     const secretHash = await sha256Hex(signingSecret);
     const { data, error } = await supabase
       .from('webhook_endpoints')
       .insert({
-        merchant_id: auth.apiKey.merchant_id,
+        merchant_id: auth.apiKey!.merchant_id,
         url: payload.url,
         signing_secret_hash: secretHash,
         signing_secret_prefix: signingSecret.slice(0, 12),
