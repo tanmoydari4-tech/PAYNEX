@@ -20,6 +20,13 @@ export class ApiError extends Error {
   }
 }
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '');
+
+function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  return API_BASE_URL ? `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}` : path;
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {
@@ -34,15 +41,16 @@ export async function apiRequest<T>(
     ...(options.headers ?? {}),
   };
 
-  const response = await fetch(path, {
+  const response = await fetch(resolveApiUrl(path), {
     method: options.method ?? 'GET',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
   const text = await response.text();
+  const isHtml = /^\s*<(!doctype|html)/i.test(text);
   let parsed: Record<string, unknown> = {};
-  if (text) {
+  if (text && !isHtml) {
     try {
       parsed = JSON.parse(text) as Record<string, unknown>;
     } catch {
@@ -51,14 +59,24 @@ export async function apiRequest<T>(
   }
 
   if (!response.ok) {
-    const message = typeof parsed.error === 'string' ? parsed.error : `Request failed (${response.status})`;
+    let message: string;
+    if (typeof parsed.error === 'string') {
+      message = parsed.error;
+    } else if (response.status === 405 || (isHtml && response.status === 404)) {
+      message =
+        'No backend API is running on this static host (GitHub Pages only serves frontend files). Connect VITE_API_BASE_URL to your deployed Supabase or Node.js backend, or use the live full-stack app URL.';
+    } else if (isHtml) {
+      message = `Backend request failed (${response.status}). Please verify your API server URL.`;
+    } else {
+      message = `Request failed (${response.status})`;
+    }
     throw new ApiError(message, response.status, parsed);
   }
   return parsed as T;
 }
 
 export async function downloadAuthenticatedCsv(path: string, filename: string) {
-  const response = await fetch(path, {
+  const response = await fetch(resolveApiUrl(path), {
     headers: memoryToken ? { Authorization: `Bearer ${memoryToken}` } : {},
   });
   if (!response.ok) {

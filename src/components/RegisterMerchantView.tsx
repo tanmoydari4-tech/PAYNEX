@@ -25,7 +25,7 @@ export function RegisterMerchantView({ onNavigate }: RegisterMerchantViewProps) 
     ownerName: '',
     email: '',
     phoneNumber: '',
-    websiteUrl: 'https://',
+    websiteUrl: '',
     businessCategory: 'SaaS & Software',
     businessAddress: '',
     password: '',
@@ -50,9 +50,12 @@ export function RegisterMerchantView({ onNavigate }: RegisterMerchantViewProps) 
     setError(null);
     setSubmitting(true);
     try {
+      const normalizedWebsiteUrl = form.websiteUrl
+        .trim()
+        .replace(/^(https?:\/\/)+/i, 'https://');
       const res = await apiRequest<RegistrationSuccess>('/api/v1/merchant/register', {
         method: 'POST',
-        body: form,
+        body: { ...form, websiteUrl: normalizedWebsiteUrl },
       });
       setResult(res);
     } catch (err) {
