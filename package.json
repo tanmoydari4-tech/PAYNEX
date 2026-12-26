@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/paynex.test.ts"
+    "test": "tsx --test tests/paynex.test.ts",
+    "build:pages": "npm run build && rm -rf docs/assets && cp -r dist/assets docs/assets && rm -rf docs/assets/aistudio && cp dist/index.html docs/index.html && cp dist/index.html docs/404.html && touch docs/.nojekyll"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

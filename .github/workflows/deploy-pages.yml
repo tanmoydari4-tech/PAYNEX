@@ -1,8 +1,8 @@
 name: Deploy PAYNEX Frontend to GitHub Pages
 
+# GitHub Pages is configured to deploy from branch: main -> /docs.
+# This workflow runs manually if you ever switch back to GitHub Actions Pages deployment.
 on:
-  push:
-    branches: ['main']
   workflow_dispatch:
 
 permissions:
@@ -42,8 +42,10 @@ jobs:
           VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
         run: npm run build
 
-      - name: Add SPA fallback page
-        run: cp dist/index.html dist/404.html
+      - name: Add SPA fallback and disable Jekyll
+        run: |
+          cp dist/index.html dist/404.html
+          touch dist/.nojekyll
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
