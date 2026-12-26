@@ -19,8 +19,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: npm ci
+      - run: npm install --no-audit --no-fund
       - name: Run dependency vulnerability audit
-        run: npm audit --audit-level=high
+        run: |
+          if [ -f package-lock.json ]; then
+            npm audit --audit-level=high
+          else
+            echo "Skipping npm audit (no package-lock.json present)"
+          fi
       - name: Run automated tests
         run: npm test

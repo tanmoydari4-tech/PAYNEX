@@ -19,11 +19,11 @@ export default function App() {
     }
   });
   const [view, setView] = useState<AppView>(() => {
-    const match = window.location.pathname.match(/^\/checkout\/([A-Za-z0-9_-]+)/);
+    const match = window.location.pathname.match(/\/checkout\/([A-Za-z0-9_-]+)/);
     return match ? 'checkout' : 'landing';
   });
   const [checkoutOrderRef, setCheckoutOrderRef] = useState<string>(() => {
-    const match = window.location.pathname.match(/^\/checkout\/([A-Za-z0-9_-]+)/);
+    const match = window.location.pathname.match(/\/checkout\/([A-Za-z0-9_-]+)/);
     return match ? match[1] : '';
   });
   const [user, setUser] = useState<AuthUser | null>(null);

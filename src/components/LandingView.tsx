@@ -1,4 +1,6 @@
 import { ArrowRight, CheckCircle2, Lock, Moon, ShieldCheck, Sun } from 'lucide-react';
+import heroBankingImg from '../assets/images/paynex_hero_banking_1798258137784.jpg';
+import securityVaultImg from '../assets/images/paynex_security_vault_1798258137672.jpg';
 import type { AppView } from '../types';
 
 interface LandingViewProps {
@@ -73,7 +75,7 @@ export function LandingView({ darkMode, onToggleTheme, onNavigate }: LandingView
 
           <div className="lg:col-span-6 relative rounded-lg overflow-hidden border border-slate-200 dark:border-slate-800 bg-[#0A1628] min-h-[300px] lg:min-h-[420px]">
             <img
-              src="/src/assets/images/paynex_hero_banking_1798258137784.jpg"
+              src={heroBankingImg}
               alt="PAYNEX institutional banking headquarters atrium"
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover object-center"
@@ -140,7 +142,7 @@ export function LandingView({ darkMode, onToggleTheme, onNavigate }: LandingView
         <div className="max-w-7xl mx-auto px-6 py-16 lg:py-20 grid grid-cols-1 lg:grid-cols-12 gap-12 items-stretch">
           <div className="lg:col-span-5 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1B30] min-h-[280px]">
             <img
-              src="/src/assets/images/paynex_security_vault_1798258137672.jpg"
+              src={securityVaultImg}
               alt="Layered security blocks in navy anodized aluminum and frosted glass"
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover"
