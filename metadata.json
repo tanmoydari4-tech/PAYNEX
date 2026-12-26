@@ -1,0 +1,6 @@
+{
+  "name": "PAYNEX — Universal Payment Management Platform",
+  "description": "Centralized multi-merchant payment management platform with strict role-based access control, dynamic UPI checkout, manual and provider verification layers, signed webhooks, refunds, and security auditing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
